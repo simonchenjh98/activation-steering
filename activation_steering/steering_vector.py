@@ -6,7 +6,7 @@ import warnings
 import numpy as np
 from sklearn.decomposition import PCA
 import torch
-from transformers import PreTrainedModel, PreTrainedTokenizerBase
+from transformers import BatchEncoding, PreTrainedModel, PreTrainedTokenizerBase
 import matplotlib.pyplot as plt
 
 from activation_steering.malleable_model import MalleableModel, get_model_layer_list
@@ -276,18 +276,33 @@ def read_representations(model: MalleableModel | PreTrainedModel, tokenizer: Pre
 def _tokenize_batch(tokenizer: PreTrainedTokenizerBase, batch: list[str]):
     """Tokenize a batch of strings while avoiding a duplicate leading BOS token."""
     bos_token = getattr(tokenizer, "bos_token", None)
-    if bos_token and all(text.startswith(bos_token) for text in batch):
+    has_bos = isinstance(bos_token, str) and len(bos_token) > 0
+    if has_bos and all(text.startswith(bos_token) for text in batch):
         return tokenizer(batch, padding=True, add_special_tokens=False, return_tensors="pt")
-    if bos_token and any(text.startswith(bos_token) for text in batch):
-        encoded_items = [
-            tokenizer(
-                text,
-                add_special_tokens=not text.startswith(bos_token),
-                return_tensors=None,
-            )
+    if has_bos and any(text.startswith(bos_token) for text in batch):
+        encoded_ids = [
+            tokenizer.encode(text, add_special_tokens=not text.startswith(bos_token))
             for text in batch
         ]
-        return tokenizer.pad(encoded_items, padding=True, return_tensors="pt")
+        max_len = max((len(ids) for ids in encoded_ids), default=0)
+        pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+        left_pad = getattr(tokenizer, "padding_side", "right") == "left"
+        padded_ids: list[list[int]] = []
+        masks: list[list[int]] = []
+        for ids in encoded_ids:
+            pad_len = max_len - len(ids)
+            if left_pad:
+                padded_ids.append([pad_id] * pad_len + ids)
+                masks.append([0] * pad_len + [1] * len(ids))
+            else:
+                padded_ids.append(ids + [pad_id] * pad_len)
+                masks.append([1] * len(ids) + [0] * pad_len)
+        return BatchEncoding(
+            {
+                "input_ids": torch.tensor(padded_ids, dtype=torch.long),
+                "attention_mask": torch.tensor(masks, dtype=torch.long),
+            }
+        )
     return tokenizer(batch, padding=True, return_tensors="pt")
 
 
@@ -345,7 +360,16 @@ def batched_get_hiddens(model, tokenizer, inputs: list[str], hidden_layer_ids: l
     Returns:
         A dictionary mapping layer IDs to numpy arrays of hidden states.
     """
+    if not isinstance(accumulate_last_x_tokens, str) and (
+        isinstance(accumulate_last_x_tokens, bool)
+        or not isinstance(accumulate_last_x_tokens, int)
+        or accumulate_last_x_tokens <= 0
+    ):
+        raise ValueError("accumulate_last_x_tokens must be positive, 'all', or 'suffix-only'.")
+
     per_input_suffixes = _resolve_per_input_suffixes(inputs, suffixes)
+    if accumulate_last_x_tokens == "suffix-only" and per_input_suffixes is None:
+        warnings.warn("'suffix-only' option used but no suffixes provided. Using last token instead.")
 
     # Initialize an empty dictionary to store the hidden states for each specified layer
     hidden_states = {layer: [] for layer in hidden_layer_ids}
@@ -375,6 +399,19 @@ def batched_get_hiddens(model, tokenizer, inputs: list[str], hidden_layer_ids: l
                 position_ids.masked_fill_(model_inputs["attention_mask"] == 0, 0)
                 model_inputs["position_ids"] = position_ids
 
+            sample_masks = None
+            if attention_mask is not None:
+                sample_masks = [attention_mask[i].to(dtype=torch.bool) for i in range(len(batch))]
+                for i, mask in enumerate(sample_masks):
+                    if not mask.any():
+                        raise ValueError(f"Input at index {batch_start + i} tokenized to 0 non-padding tokens.")
+
+            suffix_lens = (
+                [len(tokenizer.encode(s, add_special_tokens=False)) if s else 0 for s in batch_suffixes]
+                if (accumulate_last_x_tokens == "suffix-only" and batch_suffixes is not None)
+                else None
+            )
+
             # Pass the batch through the language model and retrieve the hidden states
             out = model(
                 **model_inputs,
@@ -388,36 +425,21 @@ def batched_get_hiddens(model, tokenizer, inputs: list[str], hidden_layer_ids: l
                 
                 # Iterate over each batch of hidden states
                 for i, batch_hidden in enumerate(out.hidden_states[hidden_idx]):
-                    if attention_mask is not None:
-                        mask = attention_mask[i].to(device=batch_hidden.device, dtype=torch.bool)
-                        valid_hidden = batch_hidden[mask]
+                    if sample_masks is not None:
+                        valid_hidden = batch_hidden[sample_masks[i].to(device=batch_hidden.device)]
                     else:
                         valid_hidden = batch_hidden
-
-                    if valid_hidden.shape[0] == 0:
-                        raise ValueError(f"Input at index {batch_start + i} tokenized to 0 non-padding tokens.")
+                        if valid_hidden.shape[0] == 0:
+                            raise ValueError(f"Input at index {batch_start + i} tokenized to 0 non-padding tokens.")
 
                     if accumulate_last_x_tokens == "all":
                         accumulated_hidden_state = torch.mean(valid_hidden, dim=0)
                     elif accumulate_last_x_tokens == "suffix-only":
-                        if batch_suffixes is not None:
-                            suffix_text = batch_suffixes[i]
-                            suffix_tokens = (
-                                tokenizer.encode(suffix_text, add_special_tokens=False)
-                                if suffix_text
-                                else []
-                            )
-                            if suffix_tokens:
-                                suffix_hidden = valid_hidden[-len(suffix_tokens):, :]
-                                accumulated_hidden_state = torch.mean(suffix_hidden, dim=0)
-                            else:
-                                accumulated_hidden_state = valid_hidden[-1, :]
+                        if suffix_lens is not None and suffix_lens[i] > 0:
+                            accumulated_hidden_state = torch.mean(valid_hidden[-suffix_lens[i]:, :], dim=0)
                         else:
-                            warnings.warn("'suffix-only' option used but no suffixes provided. Using last token instead.")
                             accumulated_hidden_state = valid_hidden[-1, :]
                     else:
-                        if isinstance(accumulate_last_x_tokens, int) and accumulate_last_x_tokens <= 0:
-                            raise ValueError("accumulate_last_x_tokens must be positive, 'all', or 'suffix-only'.")
                         accumulated_hidden_state = torch.mean(valid_hidden[-accumulate_last_x_tokens:, :], dim=0)
                     
                     hidden_states[layer_id].append(accumulated_hidden_state.squeeze().cpu().numpy())
